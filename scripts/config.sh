@@ -160,6 +160,15 @@ if [[ "$DRAFTS" == 1 ]]; then
     export TF_INKLING2_SHARED_COSTS="${TF_INKLING2_SHARED_COSTS:-1:37.1,2:48.7,3:59.3,4:67.3,8:87.4,12:107.5,16:127.7,20:150.0,24:172.3,28:186.1,32:199.9}"
   fi
 fi
+# Chat template rank 0 renders, mounted over the checkpoint's chat_template.jinja: Thinking Machines' template with one
+# fix (model/chat_template.jinja). A tool result is
+# named after the nearest earlier call with its id, not after every call with that id in the conversation. The engine
+# numbers each reply's calls call_0, call_1, ..., so in an agent loop every result answered call_0, and the upstream
+# template wrote all those calls' names into each result's header: the header of the first result grew with every new
+# call, no prompt was a prefix of the next one (the prompt cache missed with prompt_changed and re-read the conversation
+# from its first tool result), and the model read headers such as "shellshelleditedit...". With unique ids both
+# templates render the same text. CHAT_TEMPLATE= (empty) serves the checkpoint's own template.
+CHAT_TEMPLATE="${CHAT_TEMPLATE-model/chat_template.jinja}"
 VISION="${VISION:-1}"
 VISION_URLS="${VISION_URLS:-0}"
 VISION_MAX_IMAGES="${VISION_MAX_IMAGES:-}"

@@ -114,6 +114,34 @@ Only the 8 full-attention layers keep KV for the whole context in the pool. The 
 
 The engine log confirms it at start: `paged global int4 KV pool: 1048576 tokens (1024 pages x 1024) shared across 4 slots`. To change it, set `TF_INKLING2_GLOBAL_POOL_TOKENS` (a multiple of 1,024), `CONTEXT` (up to `1048576` for one stream) and `PARALLEL`.
 
+## Chat template
+
+Rank 0 serves [`model/chat_template.jinja`](model/chat_template.jinja): Thinking Machines' Inkling 2 template with one
+fix in how a tool result's header is named. It is bind-mounted over the checkpoint's `chat_template.jinja` inside the
+container; the files on disk are untouched. It is not passed with `--chat-template` because the engine keeps Inkling 2's
+native reply handling (thinking, text and tool-call blocks) only for the checkpoint's own template. With an override,
+replies come back with the raw blocks in `content`.
+
+- **What changes.** The upstream template looks a result's `tool_call_id` up in every assistant message of the
+  conversation, later ones included, and appends the name of each call it matches. The fixed template takes the
+  nearest earlier call with that id.
+- **Why it matters here.** The engine numbers each reply's calls `call_0`, `call_1`, ... In an agent loop (OpenCode
+  and similar clients send the whole conversation again after every tool result) almost every result answers
+  `call_0`. Each new call was then appended to the header of every earlier result, for example
+  `<|message_tool|>shellshelleditedit...`.
+- **The cost.** No prompt was a prefix of the next one. The prompt cache missed (`prompt_changed` in `/metrics`) and
+  re-read the conversation from its first tool result on every step: 10-27 s of TTFT at 50-90K tokens. The model
+  also read malformed headers.
+- **Equivalence.** With unique call ids both templates render the same text.
+
+To check a running server (it only calls `/tokenize` and `/detokenize`: no GPU work):
+
+```bash
+tools/prompt_prefix_check.py --url http://127.0.0.1:8888    # OK: every step is a prefix of the next
+```
+
+`CHAT_TEMPLATE= ./start.sh restart` serves the checkpoint's own template instead.
+
 ## Configuration
 
 Override via environment variables or `.env` (defaults in [`scripts/config.sh`](scripts/config.sh)):
@@ -133,6 +161,7 @@ Override via environment variables or `.env` (defaults in [`scripts/config.sh`](
 | `TF_INKLING2_GLOBAL_POOL_TOKENS` | `1048576` | Pooled global KV tokens shared across streams (`1024`-token pages) |
 | `DRAFTS` / `VISION` | `1` / `1` | Enable DSpark speculative decoding / native vision tower |
 | `PORT` / `HOST` | `8888` / `0.0.0.0` | API listen address on `spark1` |
+| `CHAT_TEMPLATE` | `model/chat_template.jinja` | Chat template rank 0 serves (see [Chat template](#chat-template)); empty: the checkpoint's own |
 
 ## Credits
 
