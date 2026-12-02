@@ -222,7 +222,12 @@ else
     WEIGHTS_GIB="${WEIGHTS_GIB:-58}"
   fi
 fi
-CKPT_GIB="${CKPT_GIB:-$(du -sbL --apparent-size "$MODEL_DIR"/model*.safetensors 2>/dev/null | awk '{ s += $1 } END { printf "%d", s / 1073741824 + 0.5 }')}"
+# Display-only (start.sh's loading heartbeat), so 0 until the checkpoint is downloaded is fine. The `|| true` is
+# load-bearing: under the callers' pipefail a missing or empty MODEL_DIR fails du's side of the pipeline, and set -e
+# would kill start.sh/prepare.sh/stop.sh silently right here — before any output, and before prepare.sh could
+# download the checkpoint that would make the glob match.
+CKPT_GIB="${CKPT_GIB:-$(du -sbL --apparent-size "$MODEL_DIR"/model*.safetensors 2>/dev/null | awk '{ s += $1 } END { printf "%d", s / 1073741824 + 0.5 }' || true)}"
+CKPT_GIB="${CKPT_GIB:-0}"
 GLOBAL_KV_HEADS=8
 kv_bytes_per_token() {
   local heads=$(( GLOBAL_KV_HEADS / TP ))
