@@ -23,7 +23,7 @@ The recipe serves one of two checkpoints, chosen by the `DERISKED` flag. Both us
 
 | | `DERISKED=0` (default) | `DERISKED=1` (Cyber lane) |
 | --- | --- | --- |
-| Checkpoint | [`Mia-AiLab/Inkling-2-Small-EXL3-2.55bpw`](https://huggingface.co/Mia-AiLab/Inkling-2-Small-EXL3-2.55bpw) | [`Mia-AiLab/Inkling-2-Small-DERISKED-Cyber-2.55bpw`](https://huggingface.co/Mia-AiLab/Inkling-2-Small-DERISKED-Cyber-2.55bpw) (gated: request access on Hugging Face and log in with `hf auth login` before the first start) |
+| Checkpoint | [`Mia-AiLab/Inkling-2-Small-EXL3-2.55bpw`](https://huggingface.co/Mia-AiLab/Inkling-2-Small-EXL3-2.55bpw) | [`Mia-AiLab/Inkling-2-Small-DERISKED-Cyber-2.55bpw`](https://huggingface.co/Mia-AiLab/Inkling-2-Small-DERISKED-Cyber-2.55bpw) (gated: accept the access agreement first, see below) |
 | Quantized from | Stock [`thinkingmachines/Inkling-2-Small`](https://huggingface.co/thinkingmachines/Inkling-2-Small) | [`Blackfrost-Research/Inkling-2-Small-Derisked`](https://huggingface.co/Blackfrost-Research/Inkling-2-Small-Derisked) |
 | Local directory (`MODEL_DIR`) | `~/models/hf/Inkling-2-Small-EXL3-2.55bpw-g28` | `~/models/hf/Inkling-2-Small-Derisked-EXL3-2.55bpw-s28` |
 | Served model label | `Inkling-2-Small` | `Inkling-2-Small-DERISKED` |
@@ -42,6 +42,13 @@ The recipe serves one of two checkpoints, chosen by the `DERISKED` flag. Both us
 ./stop.sh && DERISKED=1 TP=4 ./start.sh    # TP=4, Cyber lane
 ./stop.sh && ./start.sh                     # back to the default
 ```
+
+**Access agreement.** The Cyber checkpoint is gated on Hugging Face. Access is granted automatically once you accept its terms: use only for security research, authorized security testing and model evaluation, and follow the Derisked release's and Thinking Machines Lab's terms. Before the first `DERISKED=1` start:
+
+1. Open the [model page](https://huggingface.co/Mia-AiLab/Inkling-2-Small-DERISKED-Cyber-2.55bpw), sign in, fill in the form and click **Agree and access**.
+2. On `spark1`, log in with the same account: `hf auth login` (or `export HF_TOKEN=hf_...`; the token is needed when the host has no `hf` CLI and the download runs inside the Docker image).
+
+Without both, the automatic download fails with `401`/`403`. The default checkpoint (`DERISKED=0`) is not gated.
 
 Each lane needs its own NFS export on `spark1` (see Quick start). Set `DERISKED=1` in `.env` to make the Cyber lane the default.
 
