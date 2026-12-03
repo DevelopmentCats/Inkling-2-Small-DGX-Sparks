@@ -110,6 +110,16 @@ docker image inspect "$IMAGE" >/dev/null 2>&1 || { have_image=0; (( DRY )) && wa
 KCACHE=$(docker image inspect -f '{{index .Config.Labels "tf.patches"}}' "$IMAGE" 2>/dev/null || true)
 [[ "$KCACHE" =~ ^[0-9a-f]{12}$ ]] || KCACHE=$(image_hash)
 [[ -f "$MODEL_DIR/config.json" && -f "$MODEL_DIR/model.safetensors.index.json" ]] || { (( DRY )) && warn "checkpoint missing in $MODEL_DIR" || die "checkpoint missing in $MODEL_DIR"; }
+# CHAT_TEMPLATE (scripts/config.sh): rank 0 reads this template as the checkpoint's own chat_template.jinja (a file bind
+# mount over it; the checkpoint on disk is untouched). Not --chat-template: the engine runs Inkling 2's native reply
+# handling (thinking, text and tool-call blocks) only for the checkpoint's template (server/hf_text.zig: native_inkling2
+# needs template_override == null), and an override returns the raw blocks as content. The workers render nothing.
+RANK0_TEMPLATE=()
+if [[ -n "$CHAT_TEMPLATE" ]]; then
+  [[ -f "$CHAT_TEMPLATE" ]] || die "CHAT_TEMPLATE=$CHAT_TEMPLATE is not a file (CHAT_TEMPLATE= serves the checkpoint's template)"
+  [[ -f "$MODEL_DIR/chat_template.jinja" ]] || die "$MODEL_DIR has no chat_template.jinja for CHAT_TEMPLATE to stand in for"
+  RANK0_TEMPLATE=(-v "$(readlink -f "$CHAT_TEMPLATE")":"$MODEL_MOUNT/chat_template.jinja":ro)
+fi
 
 step 2 "Checks: arguments, previous server, port, memory, CX7 fabric"
 if (( have_image )); then
@@ -201,6 +211,7 @@ here_cmd=(docker run -d --name "$CONTAINER_NAME" --init --restart=no
           -v "$MODEL_DIR":"$MODEL_MOUNT":ro
           -v "$KERNEL_CACHE/$KCACHE":/cache
           -v "$KERNEL_CACHE/home":/cache/home
+          ${RANK0_TEMPLATE[@]+"${RANK0_TEMPLATE[@]}"}
           "$IMAGE" ${RANK0_PRE[@]+"${RANK0_PRE[@]}"}
           tensorfold-native serve "$MODEL_MOUNT" --name "$SERVED_NAME" --host "$HOST" --port "$PORT"
           "${SERVE_ARGS[@]}" ${USER_ARGS[@]+"${USER_ARGS[@]}"})
