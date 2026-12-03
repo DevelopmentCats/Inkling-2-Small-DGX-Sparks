@@ -11,9 +11,9 @@
   <a href="https://x.com/MiaAI_lab" target="_blank" rel="noopener noreferrer" style="display:inline-block;margin:0 8px;vertical-align:middle;"><img src="https://img.shields.io/badge/Follow%20me%20on%20X-000000?style=for-the-badge&logo=x&logoColor=white" alt="Follow Mia on X" height="28" style="height:28px;width:auto;vertical-align:middle;border:0;" /></a>
 </p>
 
-> **Release v1.0** (2026-12-02): the first release of this recipe, TensorFold patches `0001`–`0085`.
+> **Release v1.2** (2026-12-03): TensorFold patches `0001`–`0088` — CUDA structured output (`json_schema`/`json_object`, `tool_choice: required`/named), paged global KV pool admission scaling with `PARALLEL`, chat-template tool-result prefix fix, `CKPT_GIB`/`MASTER_ADDR` startup fixes, and prompt-cache lookup diagnostics.
 
-Serve **[Mia-AiLab/Inkling-2-Small-EXL3-2.55bpw](https://huggingface.co/Mia-AiLab/Inkling-2-Small-EXL3-2.55bpw)** (default) or **[Mia-AiLab/Inkling-2-Small-DERISKED-Cyber-2.55bpw](https://huggingface.co/Mia-AiLab/Inkling-2-Small-DERISKED-Cyber-2.55bpw)** (`DERISKED=1`) on **2× NVIDIA DGX Spark (GB10 `sm_121`, TP=2)** or **4× DGX Spark (TP=4)** using [TensorFold](https://github.com/ajensenwaud/TensorFold) (`tensorfold-native`, patches `0001`–`0085`).
+Serve **[Mia-AiLab/Inkling-2-Small-EXL3-2.55bpw](https://huggingface.co/Mia-AiLab/Inkling-2-Small-EXL3-2.55bpw)** (default) or **[Mia-AiLab/Inkling-2-Small-DERISKED-Cyber-2.55bpw](https://huggingface.co/Mia-AiLab/Inkling-2-Small-DERISKED-Cyber-2.55bpw)** (`DERISKED=1`) on **2× NVIDIA DGX Spark (GB10 `sm_121`, TP=2)** or **4× DGX Spark (TP=4)** using [TensorFold](https://github.com/ajensenwaud/TensorFold) (`tensorfold-native`, patches `0001`–`0088`).
 
 The checkpoint (~188 GiB) lives on `spark1` only; workers mount it read-only over NFSv4.2 on ConnectX-7 (`10.80.0.1`) and communicate via RoCE v2 / NCCL.
 
