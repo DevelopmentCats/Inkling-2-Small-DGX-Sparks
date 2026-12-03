@@ -163,17 +163,22 @@ Override via environment variables or `.env` (defaults in [`scripts/config.sh`](
 | `PORT` / `HOST` | `8888` / `0.0.0.0` | API listen address on `spark1` |
 | `CHAT_TEMPLATE` | `model/chat_template.jinja` | Chat template rank 0 serves (see [Chat template](#chat-template)); empty: the checkpoint's own |
 
+## Troubleshooting
+
+- **Prompt cache stops resuming on long chats (`resumed at 0, kept 0` with frozen counters):** Tracked upstream in [TensorFold #6133](https://github.com/ashhart/TensorFold/issues/6133). If a long agent session suddenly re-reads the entire prompt on every turn and `docker logs inkling2-small-tf 2>&1 | grep "prompt cache:" | tail` shows `resumed at 0, kept 0` with unchanging `hits`/`misses` counts, restart the server once idle (`./stop.sh && ./start.sh`). Patch `0088` logs the underlying lookup error name (`prompt cache: lookup failed (...)`) and increments `failed` so stuck states are visible in server logs.
+
 ## Credits
 
 ### MiaAI-Lab
 
-All patches (`0001`–`0085`), cluster orchestration scripts (`start.sh`, `stop.sh`, `scripts/`), microbenchmarking/verification harnesses (`tools/`), and the EXL3 2.55 bpw quantizations ([`Inkling-2-Small-EXL3-2.55bpw`](https://huggingface.co/Mia-AiLab/Inkling-2-Small-EXL3-2.55bpw) and [`Inkling-2-Small-DERISKED-Cyber-2.55bpw`](https://huggingface.co/Mia-AiLab/Inkling-2-Small-DERISKED-Cyber-2.55bpw)) were originally developed by **[MiaAI-Lab](https://github.com/MiaAI-Lab)**:
+All patches (`0001`–`0088`), cluster orchestration scripts (`start.sh`, `stop.sh`, `scripts/`), microbenchmarking/verification harnesses (`tools/`), and the EXL3 2.55 bpw quantizations ([`Inkling-2-Small-EXL3-2.55bpw`](https://huggingface.co/Mia-AiLab/Inkling-2-Small-EXL3-2.55bpw) and [`Inkling-2-Small-DERISKED-Cyber-2.55bpw`](https://huggingface.co/Mia-AiLab/Inkling-2-Small-DERISKED-Cyber-2.55bpw)) were originally developed by **[MiaAI-Lab](https://github.com/MiaAI-Lab)**:
 
 - **Patches `0001`–`0007`**: TP=2 / TP=4 Inkling 2 Small support, ModelOpt NVFP4/MXFP8 loading, FP8 KV cache, exact prefill, multi-rank comms, bandwidth-optimized kernels, and DSpark speculative decoding.
 - **Patches `0008`, `0010`–`0050`**: EXL3 `mcg`-codebook routed experts alongside BF16 dense weights, decode/prefill kernel fusions, RoCE v2 all-gather integration, 4,096-row 128-member prompt tiling, PDL & L2 staging, TP=2 DSpark drafter, Q8/EXL3 decode optimizations, and fixed-shape kernels.
 - **Patches `0009` & `0065`**: Hadamard-rotated `int4` KV cache and pooled/paged global `int4` KV cache (adapted from [gr8](https://github.com/kindlingai/gr8), credited below).
 - **Patches `0051`–`0064`, `0066`–`0081`**: Blackwell (`sm_121`) Tensor Core acceleration — Q8 TC decode (`m16n8k16`), RoCE BF16 all-reduce, FlashAttention-2 sliding prompt attention, dense & EXL3 MXFP8 prefill (`m16n8k32`), DSpark Q4 TC & INT4-g128 vocab pick, FP8 E4M3 paged DSpark KV, FP8 E4M3 global `int4` prompt attention with chunk pre-expansion, CUDA graph capture for DSpark `walkBatch` & `encodeBatch`, TP-sharded sampled winner reduction, seed-coupled keyed Gumbel-max sampling, EXL3 K-loop interleaving, and direct BF16 `down_fuse` into RoCE.
 - **Patches `0082`–`0085`**: Server reliability, prompt caching, and tool-calling ergonomics — grammar cleanup on failed stream open, `TF_EXTRA_EOS` custom stop tokens, rejected tool-call diagnostics, message-boundary prompt caching & shared-prefix forking (`snap_cut_invariant` + `snap_fork`), and stray tool-call rescue (patches `0082`, `0083`, `0085` ported from our [GLM-5.3-DERISKED-Cyber-DGX-Sparks-TensorFold](https://github.com/MiaAI-Lab/GLM-5.3-DERISKED-Cyber-DGX-Sparks-TensorFold) and [Inkling-2-Mini-DGX-Spark-TensorFold](https://github.com/MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold) recipes).
+- **Patches `0086`–`0088`**: Paged global KV pool admission accounting (charge fixed pool once regardless of `PARALLEL`), grammar-constrained structured output on CUDA (`first_masked` + masked `verifyShared` for `response_format: json_schema`/`json_object` and `tool_choice: required`/named), and prompt-cache lookup error logging in `lane_stream.kept()`.
 - **Benchmarking**: Throughput and latency measurements were collected with **[sparkDash](https://github.com/MiaAI-Lab/sparkDash/)**.
 
 ### Upstream Projects & Acknowledgements
@@ -193,6 +198,6 @@ This recipe stands on the shoulders of many outstanding open-source projects and
 
 ## License
 
-This repository (scripts, patches `0001`–`0085`, tools, and documentation) is licensed under the **[Apache License 2.0](LICENSE)**.
+This repository (scripts, patches `0001`–`0088`, tools, and documentation) is licensed under the **[Apache License 2.0](LICENSE)**.
 
 Third-party components built into the container image or adapted in patches (including TensorFold, gr8, XGrammar, DLPack, Zig, libjpeg-turbo, libwebp, and NVIDIA NGC/CUDA components) remain subject to their respective licenses, copies of which are preserved under `/opt/tensorfold/share/doc/tensorfold/` inside the built image. Model weights are governed by their respective Hugging Face model card licenses.
