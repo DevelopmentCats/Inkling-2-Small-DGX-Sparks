@@ -191,14 +191,50 @@ for r in ranks:
 ' "$@"
 }
 
+# Rank 0's CX7 address on a subnet every active worker shares, from rank-prefixed node_inventory lines (empty if none).
+pick_master_addr() {
+  python3 -c '
+import ipaddress, sys
+want = set(sys.argv[1:])
+r0, workers = [], {w: [] for w in want}
+for line in sys.stdin:
+    f = line.split()
+    if len(f) != 5 or not f[0].isdigit():
+        continue
+    try:
+        e = ipaddress.ip_interface(f[3])
+    except ValueError:
+        continue
+    if f[0] == "0":
+        r0.append(e)
+    elif f[0] in workers:
+        workers[f[0]].append(e)
+for e in r0:
+    if all(any(e.network == o.network for o in workers[w]) for w in want):
+        print(e.ip)
+        break
+' "$@"
+}
+
 declare -a NODE_DEV=() NODE_HCAS=() NODE_GID=() LINK_HEAD_ADDR=() LINK_WORKER_ADDR=()
 tp4_detect_links() {
-  local i r kind a b c d pairs missing='' peer
+  local i r kind a b c d pairs missing='' peer picked
   local -a inv=()
-  if [[ -z "$MASTER_ADDR" ]]; then
-    MASTER_ADDR=$(ip -o -4 route show default 2>/dev/null | sed -n 's/.* src \([^ ]*\).*/\1/p' | head -1)
-    [[ -n "$MASTER_ADDR" ]] || MASTER_ADDR=$(ip -o -4 addr show dev "$(ip -o -4 route show default 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -1)" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1)
-    [[ -n "$MASTER_ADDR" ]] || die "MASTER_ADDR is empty and no default route was found; set MASTER_ADDR."
+  # MASTER_ADDR must be one of this machine's own addresses: rank 0 binds NCCL_COMM_ID's ports on it and every
+  # worker routes to it. A non-local built-in default (any cluster but the recipe's) is re-picked from the CX7
+  # subnets the workers share; a non-local explicit MASTER_ADDR is a config error. Catch both here, before launch,
+  # instead of as rank 0's "could not listen on NCCL_COMM_ID's port + 1" bind failure inside its container.
+  if ! ip -o -4 addr show | awk '{ split($4, x, "/"); print x[1] }' | grep -qxF "$MASTER_ADDR"; then
+    if [[ "${MASTER_ADDR_DEFAULT:-0}" == 1 ]]; then
+      picked=$({ node_inventory | sed 's/^/0 /'
+                 for i in $(worker_ids); do wfn_n "$i" node_inventory -- node_inventory | sed "s/^/$i /"; done
+                 } | pick_master_addr $(worker_ids))
+      [[ -n "$picked" ]] || die "the default MASTER_ADDR=$MASTER_ADDR is not an address of $(hostname) and no ConnectX-7 address shared with $(active_workers ', ') was found; set MASTER_ADDR in .env to this Spark's CX7 address (ip -4 addr show)"
+      warn "the default MASTER_ADDR=$MASTER_ADDR is not an address of $(hostname); using $picked, rank 0's ConnectX-7 address shared with $(active_workers ', ') (set MASTER_ADDR in .env to choose it yourself)"
+      MASTER_ADDR=$picked
+    else
+      die "MASTER_ADDR=$MASTER_ADDR is not an address of $(hostname) (rank 0 binds NCCL_COMM_ID on it); set MASTER_ADDR in .env to this Spark's ConnectX-7 address (ip -4 addr show)"
+    fi
   fi
   inv[0]=$(node_inventory "$MASTER_ADDR")
   for i in $(worker_ids); do

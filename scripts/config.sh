@@ -86,9 +86,12 @@ NFS_OPTS="${NFS_OPTS:-ro,nfsvers=4.2,rsize=1048576,wsize=1048576,hard,proto=tcp,
 TP4_PIN_WEIGHTS="${TP4_PIN_WEIGHTS:-1}"
 
 # NCCL / ConnectX-7 RoCE fabric
-# NCCL bootstrap rides ConnectX-7: rank 0's 10.80.0.1, which every worker routes over CX7. Each rank's NCCL socket
+# NCCL bootstrap rides ConnectX-7: rank 0's MASTER_ADDR, which every worker routes over CX7. Each rank's NCCL socket
 # interface is the one that reaches MASTER_ADDR (tp4_detect_links), never a Wi-Fi port (spark2's RJ45 was down).
-MASTER_ADDR="${MASTER_ADDR:-10.80.0.1}"
+# 10.80.0.1 is the recipe cluster's own fabric; on any other cluster set MASTER_ADDR to this Spark's CX7 address
+# (ip -4 addr show). MASTER_ADDR_DEFAULT marks the built-in default so tp4_detect_links can re-pick a non-local
+# default from the CX7 subnets the workers share, while a non-local explicit MASTER_ADDR stays an error.
+if [[ -z "${MASTER_ADDR:-}" ]]; then MASTER_ADDR=10.80.0.1; MASTER_ADDR_DEFAULT=1; else MASTER_ADDR_DEFAULT=0; fi
 NCCL_PORT="${NCCL_PORT:-29561}"
 NCCL_CHANNELS="${NCCL_CHANNELS:-4}"
 NCCL_PROTO="${NCCL_PROTO:-}" # empty: NCCL picks (LL/LL128/Simple); set to force one, e.g. NCCL_PROTO=LL
@@ -222,7 +225,12 @@ else
     WEIGHTS_GIB="${WEIGHTS_GIB:-58}"
   fi
 fi
-CKPT_GIB="${CKPT_GIB:-$(du -sbL --apparent-size "$MODEL_DIR"/model*.safetensors 2>/dev/null | awk '{ s += $1 } END { printf "%d", s / 1073741824 + 0.5 }')}"
+# Display-only (start.sh's loading heartbeat), so 0 until the checkpoint is downloaded is fine. The `|| true` is
+# load-bearing: under the callers' pipefail a missing or empty MODEL_DIR fails du's side of the pipeline, and set -e
+# would kill start.sh/prepare.sh/stop.sh silently right here — before any output, and before prepare.sh could
+# download the checkpoint that would make the glob match.
+CKPT_GIB="${CKPT_GIB:-$(du -sbL --apparent-size "$MODEL_DIR"/model*.safetensors 2>/dev/null | awk '{ s += $1 } END { printf "%d", s / 1073741824 + 0.5 }' || true)}"
+CKPT_GIB="${CKPT_GIB:-0}"
 GLOBAL_KV_HEADS=8
 kv_bytes_per_token() {
   local heads=$(( GLOBAL_KV_HEADS / TP ))
