@@ -1,0 +1,566 @@
+From 60b67348eb871daa8426672e3f0dae4480fe6a31 Mon Sep 17 00:00:00 2001
+From: DevelopmentCats <christofer@coder.com>
+Date: Tue, 8 Dec 2026 06:23:41 +0000
+Subject: [PATCH] inkling2: kept states hold their global pages and restore
+ into any slot
+
+With the paged global int4 KV pool (0065) a kept prompt state copied only its
+slot's sliding rings and conv states and left its global rows in the slot, so
+the next fresh pass on that slot made it stale (SnapshotStale) and a stream
+could resume only in the slot it was kept from. With more conversations than
+slots, agents re-read 20k+ token prompts at ~2k tok/s.
+
+Pool pages now carry reference counts. A kept state holds the pages under its
+first `at` positions; restoring it into any slot shares them and copies only
+the page `at` falls inside, which the slot then writes. Under pool pressure
+the least recently used states let go of their pages first. Without the pool
+states stay bound to their slot as before.
+---
+ zig/src/families/inkling2/engine.zig  |  10 +-
+ zig/src/families/inkling2/follow.zig  |   2 +-
+ zig/src/families/inkling2/forward.zig |  86 +++++++--
+ zig/src/families/inkling2/kept.zig    | 245 +++++++++++++++++++++++---
+ zig/src/families/inkling2/lanes.zig   |   4 +-
+ 5 files changed, 305 insertions(+), 42 deletions(-)
+
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index 3965828bf..4f85f6038 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -116,7 +116,7 @@ pub const Engine = struct {
+         const c = try cfg.Config.read(gpa, io, dir);
+         var stream = try cuda.Stream.init(d, false);
+         errdefer stream.deinit();
+-        e.* = .{ .gpa = gpa, .io = io, .d = d, .c = c, .m = try fw.Modules.load(d), .stream = stream, .w = undefined, .shape_p = undefined, .shape_d = undefined, .bp = undefined, .bd = undefined, .capacity = o.capacity, .picks = undefined, .picks_host = &.{}, .smp = undefined, .spans = &.{}, .graphs = undefined, .gengine = .{ .d = d }, .states = .{ .gpa = gpa } };
++        e.* = .{ .gpa = gpa, .io = io, .d = d, .c = c, .m = try fw.Modules.load(d), .stream = stream, .w = undefined, .shape_p = undefined, .shape_d = undefined, .bp = undefined, .bd = undefined, .capacity = o.capacity, .picks = undefined, .picks_host = &.{}, .smp = undefined, .spans = &.{}, .graphs = undefined, .gengine = .{ .d = d }, .states = .{ .gpa = gpa, .stream = stream } };
+         errdefer e.m.deinit(); // e's copy: it holds the prompt projections and the scratch reserve grows
+         const env = @import("sys").environment;
+         e.batch_sample = try env.read(bool, "TF_INKLING2_BATCH_SAMPLE", true);
+@@ -726,7 +726,7 @@ pub const Engine = struct {
+         }
+     }
+ 
+-    /// Bytes a kept state takes on this rank: the slot's sliding rings and conv states (global rows stay in place).
++    /// Bytes a kept state takes on this rank: the slot's sliding rings and conv states (global rows stay in the pool).
+     pub fn stateBytes(e: *const Engine) u64 {
+         return kept.bytes(&e.c, &e.st.?, e.convBytes());
+     }
+@@ -737,13 +737,13 @@ pub const Engine = struct {
+         try e.states.save(e.d, e.stream, &e.c, &e.st.?, e.slot, id, at, e.convBytes());
+     }
+ 
+-    /// The bound slot restored to state `id` (it must be the state's slot, still holding its rows).
++    /// The bound slot restored to state `id` (any slot when the state holds its global pages, else its own).
+     pub fn restoreState(e: *Engine, id: u64) !void {
+         try e.states.restore(e.d, e.stream, &e.c, &e.st.?, e.slot, id);
+         if (e.st.?.pool_pages > 0 and e.slot < e.st.?.slots) e.st.?.slot_active[e.slot] = true;
+     }
+ 
+-    /// A stream left the rounds: mark its slot inactive and return its global pages if no kept state needs them.
++    /// A stream left the rounds: mark its slot inactive and return its global pages if no slot-bound state needs them.
+     pub fn releaseSlot(e: *Engine, slot: usize) void {
+         if (e.st) |*st| {
+             if (st.pool_pages > 0 and slot < st.slots) {
+@@ -755,7 +755,7 @@ pub const Engine = struct {
+ 
+     pub fn dropState(e: *Engine, id: u64) void {
+         e.stream.synchronize() catch {};
+-        e.states.drop(id);
++        e.states.drop(if (e.st) |*st| st else null, id);
+     }
+ };
+ 
+diff --git a/zig/src/families/inkling2/follow.zig b/zig/src/families/inkling2/follow.zig
+index 3daad7ff4..dfec8594d 100644
+--- a/zig/src/families/inkling2/follow.zig
++++ b/zig/src/families/inkling2/follow.zig
+@@ -239,7 +239,7 @@ pub const Leader = struct {
+         if (cancel) |c| if (c.check(c.ptr)) return error.Cancelled;
+         if (from) |id| {
+             const w = x.e.states.where(id) orelse return error.SnapshotStale;
+-            if (w.at != start or w.slot != x.e.slot) return error.BadChunk;
++            if (w.at != start or (w.bound and w.slot != x.e.slot)) return error.BadChunk;
+         } else if (start != 0 and start != x.e.pos()) return error.BadChunk;
+         try x.send(.{ .kind = @backingInt(Kind.chunk), .depth = @intCast(start), .a = ids.len, .seed = from orelse 0 }, part);
+         if (from) |id| try x.e.restoreState(id);
+diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+index 268c8f14e..6354d6d65 100644
+--- a/zig/src/families/inkling2/forward.zig
++++ b/zig/src/families/inkling2/forward.zig
+@@ -492,6 +492,7 @@ pub const State = struct {
+     page_table_host: []i32 = &.{},
+     page_table_dev: ?Buf = null,
+     page_free: []bool = &.{},
++    page_refs: []u32 = &.{}, // holders of each page: slot rows and kept states
+     free_pages: usize = 0,
+     page_table_dirty: bool = false,
+     slot_active: []bool = &.{},
+@@ -521,6 +522,8 @@ pub const State = struct {
+             try st.page_table_dev.?.upload(0, std.mem.sliceAsBytes(st.page_table_host));
+             st.page_free = try gpa.alloc(bool, st.pool_pages);
+             @memset(st.page_free, true);
++            st.page_refs = try gpa.alloc(u32, st.pool_pages);
++            @memset(st.page_refs, 0);
+             st.free_pages = st.pool_pages;
+             st.slot_active = try gpa.alloc(bool, slots);
+             @memset(st.slot_active, false);
+@@ -565,37 +568,94 @@ pub const State = struct {
+         };
+         if (missing == 0) return;
+         if (missing > st.free_pages) {
+-            // Reclaim pages from inactive slots (kept prompt snapshots) before refusing.
++            // Reclaim pages from inactive slots, then from the least recently used kept prompt states.
+             for (0..st.slots) |other| {
+                 if (other == slot or st.slot_active[other]) continue;
+-                kept_store.overwrite(other, 0);
+                 st.freeSlotPages(other);
+                 if (st.free_pages >= missing) break;
+             }
++            if (missing > st.free_pages) try kept_store.evict(st, missing, null);
+         }
+         if (missing > st.free_pages) return error.ContextFull;
+-        var next_free: usize = 0;
+         for (0..want) |p| {
+             if (row[p] >= 0) continue;
+-            while (next_free < st.pool_pages and !st.page_free[next_free]) : (next_free += 1) {}
+-            std.debug.assert(next_free < st.pool_pages);
+-            st.page_free[next_free] = false;
+-            st.free_pages -= 1;
+-            row[p] = @intCast(next_free);
+-            next_free += 1;
++            row[p] = @intCast(st.takePage().?);
+         }
+         st.page_table_dirty = true;
+     }
+ 
++    fn takePage(st: *State) ?usize {
++        if (st.free_pages == 0) return null;
++        for (st.page_free, 0..) |free, p| if (free) {
++            st.page_free[p] = false;
++            st.page_refs[p] = 1;
++            st.free_pages -= 1;
++            return p;
++        };
++        return null;
++    }
++
++    pub fn refPage(st: *State, p: usize) void {
++        std.debug.assert(st.page_refs[p] > 0);
++        st.page_refs[p] += 1;
++    }
++
++    pub fn unrefPage(st: *State, p: usize) void {
++        std.debug.assert(st.page_refs[p] > 0);
++        st.page_refs[p] -= 1;
++        if (st.page_refs[p] > 0) return;
++        st.page_free[p] = true;
++        st.free_pages += 1;
++    }
++
++    /// The pages that hold `slot`'s first `at` positions.
++    pub fn pagesOf(st: *const State, slot: usize, at: usize) []const i32 {
++        const n = @min(st.max_pages, (at + page_tokens - 1) / page_tokens);
++        return st.page_table_host[slot * st.max_pages ..][0..n];
++    }
++
++    /// `slot` takes `pages` (a kept state's) for its first `at` positions in place of its own. The slot writes from
++    /// `at` on, so a page `at` falls inside is copied first: the state keeps the original.
++    pub fn adoptPages(st: *State, d: *const cuda.Driver, stream: cuda.Stream, slot: usize, pages: []const i32, at: usize, kept_store: anytype, keep: u64) !void {
++        for (pages) |p| st.refPage(@intCast(p));
++        st.freeSlotPages(slot);
++        const row = st.page_table_host[slot * st.max_pages ..][0..st.max_pages];
++        @memcpy(row[0..pages.len], pages);
++        st.page_table_dirty = true;
++        if (pages.len == 0 or at % page_tokens == 0) return;
++        const last = pages.len - 1;
++        const old: usize = @intCast(pages[last]);
++        errdefer {
++            st.unrefPage(old);
++            row[last] = -1;
++        }
++        if (st.free_pages == 0) try kept_store.evict(st, 1, keep);
++        const q = st.takePage() orelse return error.ContextFull;
++        errdefer st.unrefPage(q);
++        try st.copyPage(d, stream, old, q);
++        st.unrefPage(old);
++        row[last] = @intCast(q);
++    }
++
++    /// Page `from`'s global K and V codes and scales to page `to`, every global layer.
++    fn copyPage(st: *const State, d: *const cuda.Driver, stream: cuda.Stream, from: usize, to: usize) !void {
++        const cb = page_tokens * st.kv * kernels.code4_bytes;
++        const sb = page_tokens * st.kv * kernels.scale4_bytes;
++        for (st.layer_global, 0..) |global, i| {
++            if (!global) continue;
++            for ([_][2]u64{ .{ st.kc[i], cb }, .{ st.vc[i], cb }, .{ st.ks[i], sb }, .{ st.vs[i], sb } }) |b| {
++                try d.check(d.api.cuMemcpyDtoDAsync_v2(b[0] + to * b[1], b[0] + from * b[1], b[1], stream.handle), "cuMemcpyDtoDAsync");
++            }
++        }
++    }
++
+     pub fn freeSlotPages(st: *State, slot: usize) void {
+         if (st.pool_pages == 0) return;
+         const row = st.page_table_host[slot * st.max_pages ..][0..st.max_pages];
+         var freed = false;
+         for (row) |*entry| {
+             if (entry.* >= 0) {
+-                const phys: usize = @intCast(entry.*);
+-                st.page_free[phys] = true;
+-                st.free_pages += 1;
++                st.unrefPage(@intCast(entry.*));
+                 entry.* = -1;
+                 freed = true;
+             }
+@@ -629,6 +689,7 @@ pub const State = struct {
+         if (st.pool_pages > 0) {
+             @memset(st.page_table_host, -1);
+             @memset(st.page_free, true);
++            @memset(st.page_refs, 0);
+             @memset(st.slot_active, false);
+             st.free_pages = st.pool_pages;
+             try st.page_table_dev.?.upload(0, std.mem.sliceAsBytes(st.page_table_host));
+@@ -652,6 +713,7 @@ pub const State = struct {
+         if (st.page_table_dev) |*b| b.free();
+         if (st.page_table_host.len > 0) st.gpa.free(st.page_table_host);
+         if (st.page_free.len > 0) st.gpa.free(st.page_free);
++        if (st.page_refs.len > 0) st.gpa.free(st.page_refs);
+         if (st.slot_active.len > 0) st.gpa.free(st.slot_active);
+         if (st.layer_global.len > 0) st.gpa.free(st.layer_global);
+         for (st.bufs.items) |*b| b.free();
+diff --git a/zig/src/families/inkling2/kept.zig b/zig/src/families/inkling2/kept.zig
+index f298178d5..a7b1c8045 100644
+--- a/zig/src/families/inkling2/kept.zig
++++ b/zig/src/families/inkling2/kept.zig
+@@ -1,11 +1,14 @@
+-//! Kept prompt states: a slot's sliding rings and conv states copied out; its global rows stay in the slot.
++//! Kept prompt states: a slot's sliding rings and conv states copied out. With the paged global KV pool a state also
++//! holds its global pages, so it outlives its slot's next pass and restores into any slot; without the pool its global
++//! rows stay in the slot.
+ const std = @import("std");
+ const cuda = @import("cuda");
+ const cfg = @import("shape.zig");
+ const fw = @import("forward.zig");
+ 
+-/// One kept state: the slot whose global rows it needs, where it stands, its copy (null once a pass overwrote it).
+-const Snap = struct { slot: usize, at: usize, buf: ?cuda.DeviceBuffer };
++/// One kept state: the slot it was kept from, where it stands, its copy (null once let go), its global pages (empty
++/// without the pool, when it needs its slot's rows) and when it was last kept or restored.
++const Snap = struct { slot: usize, at: usize, buf: ?cuda.DeviceBuffer, pages: []i32 = &.{}, used: u64 = 0 };
+ 
+ /// Bytes a state takes on this rank: every sliding layer's K and V ring of one slot, then its conv states.
+ pub fn bytes(c: *const cfg.Config, st: *const fw.State, conv: usize) u64 {
+@@ -26,71 +29,111 @@ fn scaleBytes(st: *const fw.State) usize {
+     return if (st.kv8) st.kv * st.ring[0] * 4 else 0;
+ }
+ 
+-/// States by id (the same ids on every rank); each names the slot that holds its global rows.
++/// States by id (the same ids on every rank, which keep, restore and let go of them in the same order).
+ pub const Store = struct {
+     gpa: std.mem.Allocator,
++    stream: ?cuda.Stream = null, // drained before a state's copy is freed under a pass
+     map: std.AutoHashMapUnmanaged(u64, Snap) = .empty,
++    clock: u64 = 0,
+ 
+     pub fn deinit(s: *Store) void {
+         var it = s.map.valueIterator();
+-        while (it.next()) |x| if (x.buf) |*b| b.free();
++        while (it.next()) |x| {
++            if (x.buf) |*b| b.free();
++            s.gpa.free(x.pages);
++        }
+         s.map.deinit(s.gpa);
+     }
+ 
+-    /// The slot's state at `at` copied under `id`.
+-    pub fn save(s: *Store, d: *const cuda.Driver, stream: cuda.Stream, c: *const cfg.Config, st: *const fw.State, slot: usize, id: u64, at: usize, conv: usize) !void {
++    /// The slot's state at `at` copied under `id`, holding the slot's global pages when they are pooled.
++    pub fn save(s: *Store, d: *const cuda.Driver, stream: cuda.Stream, c: *const cfg.Config, st: *fw.State, slot: usize, id: u64, at: usize, conv: usize) !void {
+         if (s.map.contains(id)) return error.BadKeep;
++        try s.map.ensureUnusedCapacity(s.gpa, 1);
++        const pages: []i32 = if (st.pool_pages > 0) try s.gpa.dupe(i32, st.pagesOf(slot, at)) else &.{};
++        errdefer s.gpa.free(pages);
++        for (pages) |p| if (p < 0) return error.BadKeep;
+         var buf = try cuda.DeviceBuffer.alloc(d, bytes(c, st, conv));
+         errdefer buf.free();
+         try copy(d, stream, c, st, slot, buf.ptr, true);
+         try stream.synchronize();
+-        try s.map.put(s.gpa, id, .{ .slot = slot, .at = at, .buf = buf });
++        for (pages) |p| st.refPage(@intCast(p));
++        s.clock += 1;
++        s.map.putAssumeCapacity(id, .{ .slot = slot, .at = at, .buf = buf, .pages = pages, .used = s.clock });
+     }
+ 
+-    /// State `id` back into `slot` (its own, its global rows still there): rings, conv states and length.
++    /// State `id` back into `slot`: rings, conv states and length, and its global pages when it holds them (else
++    /// `slot` must be its own, its global rows still there).
+     pub fn restore(s: *Store, d: *const cuda.Driver, stream: cuda.Stream, c: *const cfg.Config, st: *fw.State, slot: usize, id: u64) !void {
+-        const x = s.map.get(id) orelse return error.SnapshotStale;
++        const x = s.map.getPtr(id) orelse return error.SnapshotStale;
+         const buf = x.buf orelse return error.SnapshotStale;
+-        if (x.slot != slot) return error.SnapshotElsewhere;
++        if (x.pages.len > 0) {
++            try st.adoptPages(d, stream, slot, x.pages, x.at, s, id);
++        } else if (x.slot != slot) return error.SnapshotElsewhere;
+         try copy(d, stream, c, st, slot, buf.ptr, false);
+         st.pos[slot] = x.at;
++        s.clock += 1;
++        x.used = s.clock;
+     }
+ 
+     /// A pass on `slot` from `from` rewrites its rows past it: the states that need them go (their ids stay, stale).
++    /// States holding their own pages need nothing of the slot.
+     pub fn overwrite(s: *Store, slot: usize, from: usize) void {
+         var it = s.map.valueIterator();
+-        while (it.next()) |x| if (x.slot == slot and x.at > from) if (x.buf) |*b| {
++        while (it.next()) |x| if (x.pages.len == 0 and x.slot == slot and x.at > from) if (x.buf) |*b| {
+             b.free();
+             x.buf = null;
+         };
+     }
+ 
+-    pub fn drop(s: *Store, id: u64) void {
+-        const kv = s.map.fetchRemove(id) orelse return;
+-        if (kv.value.buf) |b| {
+-            var bb = b;
+-            bb.free();
++    /// Pooled states let go, least recently used first and never `keep`, until `need` pages are free or none is
++    /// left (their ids stay, stale).
++    pub fn evict(s: *Store, st: *fw.State, need: usize, keep: ?u64) !void {
++        while (st.free_pages < need) {
++            var oldest: ?*Snap = null;
++            var it = s.map.iterator();
++            while (it.next()) |kv| {
++                const x = kv.value_ptr;
++                if (x.buf == null or x.pages.len == 0) continue;
++                if (keep) |k| if (kv.key_ptr.* == k) continue;
++                if (oldest == null or x.used < oldest.?.used) oldest = x;
++            }
++            const x = oldest orelse return;
++            if (s.stream) |stream| try stream.synchronize();
++            s.letGo(st, x);
+         }
+     }
+ 
++    fn letGo(s: *Store, st: ?*fw.State, x: *Snap) void {
++        if (x.buf) |*b| b.free();
++        x.buf = null;
++        if (st) |state| for (x.pages) |p| state.unrefPage(@intCast(p));
++        s.gpa.free(x.pages);
++        x.pages = &.{};
++    }
++
++    pub fn drop(s: *Store, st: ?*fw.State, id: u64) void {
++        var kv = s.map.fetchRemove(id) orelse return;
++        s.letGo(st, &kv.value);
++    }
++
+     /// Whether `id` is kept and still valid.
+     pub fn holds(s: *const Store, id: u64) bool {
+         const x = s.map.get(id) orelse return false;
+         return x.buf != null;
+     }
+ 
+-    /// The slot and position of a valid state `id`.
+-    pub fn where(s: *const Store, id: u64) ?struct { slot: usize, at: usize } {
++    /// The slot and position of a valid state `id`; `bound` when it restores only into that slot.
++    pub fn where(s: *const Store, id: u64) ?struct { slot: usize, at: usize, bound: bool } {
+         const x = s.map.get(id) orelse return null;
+         if (x.buf == null) return null;
+-        return .{ .slot = x.slot, .at = x.at };
++        return .{ .slot = x.slot, .at = x.at, .bound = x.pages.len == 0 };
+     }
+ 
+-    /// Valid states on `slot` (a fresh pass there ends them all).
++    /// Valid states bound to `slot` (a fresh pass there ends them all).
+     pub fn on(s: *const Store, slot: usize) usize {
+         var n: usize = 0;
+         var it = s.map.valueIterator();
+-        while (it.next()) |x| n += @intFromBool(x.slot == slot and x.buf != null);
++        while (it.next()) |x| n += @intFromBool(x.slot == slot and x.buf != null and x.pages.len == 0);
+         return n;
+     }
+ };
+@@ -134,3 +177,161 @@ test "kept: a state at 1M holds 40 sliding layers' rings of a slot, not the glob
+     // 40 layers x K and V x 4 key heads x 3,072 slots x 128 x 2 B = 240 MiB, plus the conv states
+     try std.testing.expectEqual(@as(u64, 240 << 20) + 7, bytes(&c, &st, 7));
+ }
++
++const Fake = struct {
++    var next: u64 = 1 << 30;
++    var copies: usize = 0;
++    fn alloc(p: *cuda.abi.DevicePtr, n: usize) callconv(.c) cuda.abi.Result {
++        p.* = next;
++        next += n + 256;
++        return 0;
++    }
++    fn free(_: cuda.abi.DevicePtr) callconv(.c) cuda.abi.Result {
++        return 0;
++    }
++    fn dtod(_: cuda.abi.DevicePtr, _: cuda.abi.DevicePtr, _: usize, _: cuda.abi.Stream) callconv(.c) cuda.abi.Result {
++        copies += 1;
++        return 0;
++    }
++    fn wait(_: cuda.abi.Stream) callconv(.c) cuda.abi.Result {
++        return 0;
++    }
++    fn driver() cuda.Driver {
++        var d: cuda.Driver = .{ .lib = undefined, .api = undefined };
++        d.api.cuMemAlloc_v2 = alloc;
++        d.api.cuMemFree_v2 = free;
++        d.api.cuMemcpyDtoDAsync_v2 = dtod;
++        d.api.cuStreamSynchronize = wait;
++        return d;
++    }
++};
++
++/// Host-side state of `slots` slots over a pool of `pages` pages, for a config of 6 layers (layer 5 global).
++const Pool = struct {
++    c: cfg.Config,
++    st: fw.State,
++    lists: [4][]u64,
++    conv: [][4]u64,
++
++    fn init(gpa: std.mem.Allocator, pages: usize, slots: usize) !Pool {
++        var p: Pool = undefined;
++        p.c = .{ .layers = 6 };
++        for (0..6) |i| p.c.layer[i] = if (i == 5) .global else .sliding;
++        for (&p.lists) |*l| {
++            l.* = try gpa.alloc(u64, 6);
++            @memset(l.*, 1 << 20);
++        }
++        p.conv = try gpa.alloc([4]u64, 6);
++        @memset(p.conv, .{ 1 << 20, 1 << 20, 1 << 20, 1 << 20 });
++        const global = try gpa.alloc(bool, 6);
++        for (global, 0..) |*g, i| g.* = i == 5;
++        p.st = .{ .gpa = gpa, .kc = p.lists[0], .vc = p.lists[1], .ks = p.lists[2], .vs = p.lists[3], .conv = p.conv, .pos = try gpa.alloc(usize, slots), .ring = .{ 512, 4096 }, .kv = 1, .kv4 = true, .pool_pages = pages, .max_pages = 4, .slots = slots, .page_table_host = try gpa.alloc(i32, slots * 4), .page_free = try gpa.alloc(bool, pages), .page_refs = try gpa.alloc(u32, pages), .free_pages = pages, .slot_active = try gpa.alloc(bool, slots), .layer_global = global };
++        @memset(p.st.pos, 0);
++        @memset(p.st.page_table_host, -1);
++        @memset(p.st.page_free, true);
++        @memset(p.st.page_refs, 0);
++        @memset(p.st.slot_active, true);
++        return p;
++    }
++
++    fn deinit(p: *Pool, gpa: std.mem.Allocator) void {
++        for (p.lists) |l| gpa.free(l);
++        gpa.free(p.conv);
++        gpa.free(p.st.pos);
++        gpa.free(p.st.page_table_host);
++        gpa.free(p.st.page_refs);
++        gpa.free(p.st.page_free);
++        gpa.free(p.st.slot_active);
++        gpa.free(p.st.layer_global);
++    }
++
++    /// `slot` filled to `at` and kept under `id`.
++    fn keep(p: *Pool, s: *Store, d: *const cuda.Driver, slot: usize, id: u64, at: usize) !void {
++        try p.st.ensurePages(slot, at, s);
++        p.st.pos[slot] = at;
++        try s.save(d, .{ .d = d, .handle = null }, &p.c, &p.st, slot, id, at, 0);
++    }
++};
++
++test "kept: a pooled state outlives its slot's next pass and restores into another slot" {
++    const gpa = std.testing.allocator;
++    const d = Fake.driver();
++    var p = try Pool.init(gpa, 8, 2);
++    defer p.deinit(gpa);
++    var s: Store = .{ .gpa = gpa };
++    defer s.deinit();
++    try p.keep(&s, &d, 0, 1, 2048);
++    p.st.freeSlotPages(0); // slot 0's next fresh pass
++    try std.testing.expectEqual(@as(usize, 6), p.st.free_pages);
++    try std.testing.expect(s.holds(1));
++    const w = s.where(1).?;
++    try std.testing.expect(!w.bound);
++    try s.restore(&d, .{ .d = &d, .handle = null }, &p.c, &p.st, 1, 1);
++    try std.testing.expectEqual(@as(usize, 2048), p.st.pos[1]);
++    try std.testing.expectEqualSlices(i32, &.{ 0, 1, -1, -1 }, p.st.page_table_host[4..8]);
++    try std.testing.expectEqual(@as(u32, 2), p.st.page_refs[0]);
++    s.drop(&p.st, 1);
++    p.st.freeSlotPages(1);
++    try std.testing.expectEqual(@as(usize, 8), p.st.free_pages);
++}
++
++test "kept: a state ending inside a page gives the slot it restores into its own copy of that page" {
++    const gpa = std.testing.allocator;
++    const d = Fake.driver();
++    var p = try Pool.init(gpa, 8, 2);
++    defer p.deinit(gpa);
++    var s: Store = .{ .gpa = gpa };
++    defer s.deinit();
++    try p.keep(&s, &d, 0, 7, 1500);
++    Fake.copies = 0;
++    try s.restore(&d, .{ .d = &d, .handle = null }, &p.c, &p.st, 1, 7);
++    const row = p.st.page_table_host[4..8];
++    try std.testing.expectEqual(@as(i32, 0), row[0]);
++    try std.testing.expect(row[1] != 1 and row[1] >= 0);
++    try std.testing.expectEqual(@as(u32, 2), p.st.page_refs[1]); // slot 0 and the state; slot 1 has its copy
++    try std.testing.expectEqual(@as(u32, 1), p.st.page_refs[@intCast(row[1])]);
++    // the page copy: one global layer's K and V codes and scales, then 5 sliding layers' rings and 6 layers' conv
++    try std.testing.expectEqual(@as(usize, 4 + 5 * 4 + 6 * 4), Fake.copies);
++    s.drop(&p.st, 7);
++    p.st.freeSlotPages(0);
++    p.st.freeSlotPages(1);
++    try std.testing.expectEqual(@as(usize, 8), p.st.free_pages);
++}
++
++test "kept: restoring a state into its own slot keeps the pages it shares with a later state" {
++    const gpa = std.testing.allocator;
++    const d = Fake.driver();
++    var p = try Pool.init(gpa, 8, 1);
++    defer p.deinit(gpa);
++    var s: Store = .{ .gpa = gpa };
++    defer s.deinit();
++    try p.keep(&s, &d, 0, 1, 1500);
++    try p.keep(&s, &d, 0, 2, 3000);
++    try s.restore(&d, .{ .d = &d, .handle = null }, &p.c, &p.st, 0, 1);
++    try std.testing.expect(s.holds(2));
++    const later = s.map.get(2).?.pages;
++    try std.testing.expectEqualSlices(i32, &.{ 0, 1, 2 }, later);
++    try std.testing.expect(p.st.page_table_host[1] != 1); // the slot writes from 1500 on its own copy of page 1
++    for (later) |pg| try std.testing.expect(p.st.page_refs[@intCast(pg)] >= 1);
++}
++
++test "kept: a full pool lets go of the least recently used pooled state" {
++    const gpa = std.testing.allocator;
++    const d = Fake.driver();
++    var p = try Pool.init(gpa, 4, 2);
++    defer p.deinit(gpa);
++    var s: Store = .{ .gpa = gpa };
++    defer s.deinit();
++    try p.keep(&s, &d, 0, 1, 2048);
++    try p.keep(&s, &d, 1, 2, 2048);
++    p.st.freeSlotPages(0);
++    p.st.freeSlotPages(1);
++    try std.testing.expectEqual(@as(usize, 0), p.st.free_pages);
++    try s.restore(&d, .{ .d = &d, .handle = null }, &p.c, &p.st, 1, 1); // state 1 is now the more recent
++    p.st.freeSlotPages(1);
++    p.st.slot_active[1] = false;
++    try p.st.ensurePages(0, 1024, &s);
++    try std.testing.expect(s.holds(1));
++    try std.testing.expect(!s.holds(2));
++    try std.testing.expect(s.where(2) == null);
++}
+diff --git a/zig/src/families/inkling2/lanes.zig b/zig/src/families/inkling2/lanes.zig
+index 76055354e..a708a9dbe 100644
+--- a/zig/src/families/inkling2/lanes.zig
++++ b/zig/src/families/inkling2/lanes.zig
+@@ -207,12 +207,12 @@ pub const Lanes = struct {
+         return from;
+     }
+ 
+-    /// The stream's kept state, where its pass starts (null: none, off the grid, another slot's, or overwritten).
++    /// The stream's kept state, where its pass starts (null: none, off the grid, bound to another slot, or let go).
+     fn resumeFrom(self: *Lanes, s: *lanes.Stream, len: usize, slot: u32) ?follow.Kept {
+         const saved = s.reuse.saved orelse return null;
+         const k: *const follow.Kept = @ptrCast(@alignCast(saved));
+         const w = self.x.e.states.where(k.id);
+-        if (k.at != s.reuse.at or k.at == 0 or k.at >= len or w == null or w.?.slot != slot) {
++        if (k.at != s.reuse.at or k.at == 0 or k.at >= len or w == null or (w.?.bound and w.?.slot != slot)) {
+             s.reuse_failed = true;
+             s.reuse_error = if (k.at == 0 or k.at >= len) error.SnapshotNotPrefix else if (k.at != s.reuse.at) error.SnapshotOutOfStep else error.SnapshotStale;
+             return null;
+-- 
+2.53.0
+

@@ -13,6 +13,8 @@
 
 > **Release v1.2** (2026-12-03): TensorFold patches `0001`–`0089` — CUDA structured output (`json_schema`/`json_object`, `tool_choice: required`/named), paged global KV pool admission scaling with `PARALLEL`, chat-template tool-result prefix fix, `CKPT_GIB`/`MASTER_ADDR` startup fixes, and prompt-cache lookup diagnostics.
 
+> **This fork** ([DevelopmentCats](https://github.com/DevelopmentCats)) adds patch `0090`: with the paged global KV pool, a kept prompt state holds its own global pages, so it survives its slot's next conversation and resumes in any free slot. Before it, more conversations than `PARALLEL` overwrote each other's kept states (`SnapshotStale`) and agents re-read their whole prompt.
+
 Serve **[Mia-AiLab/Inkling-2-Small-EXL3-2.55bpw](https://huggingface.co/Mia-AiLab/Inkling-2-Small-EXL3-2.55bpw)** (default) or **[Mia-AiLab/Inkling-2-Small-DERISKED-Cyber-2.55bpw](https://huggingface.co/Mia-AiLab/Inkling-2-Small-DERISKED-Cyber-2.55bpw)** (`DERISKED=1`) on **2× NVIDIA DGX Spark (GB10 `sm_121`, TP=2)** or **4× DGX Spark (TP=4)** using [TensorFold](https://github.com/ajensenwaud/TensorFold) (`tensorfold-native`, patches `0001`–`0089`).
 
 The checkpoint (~188 GiB) lives on `spark1` only; workers mount it read-only over NFSv4.2 on ConnectX-7 (`10.80.0.1`) and communicate via RoCE v2 / NCCL.
@@ -180,6 +182,10 @@ All patches (`0001`–`0089`), cluster orchestration scripts (`start.sh`, `stop.
 - **Patches `0082`–`0085`**: Server reliability, prompt caching, and tool-calling ergonomics — grammar cleanup on failed stream open, `TF_EXTRA_EOS` custom stop tokens, rejected tool-call diagnostics, message-boundary prompt caching & shared-prefix forking (`snap_cut_invariant` + `snap_fork`), and stray tool-call rescue (patches `0082`, `0083`, `0085` ported from our [GLM-5.3-DERISKED-Cyber-DGX-Sparks-TensorFold](https://github.com/MiaAI-Lab/GLM-5.3-DERISKED-Cyber-DGX-Sparks-TensorFold) and [Inkling-2-Mini-DGX-Spark-TensorFold](https://github.com/MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold) recipes).
 - **Patches `0086`–`0089`**: Paged global KV pool admission accounting (charge fixed pool once regardless of `PARALLEL`), grammar-constrained structured output on CUDA (`first_masked` + masked `verifyShared` for `response_format: json_schema`/`json_object` and `tool_choice: required`/named), prompt-cache lookup error logging in `lane_stream.kept()`, and prompt-cache resume/keep support for image-bearing conversations.
 - **Benchmarking**: Throughput and latency measurements were collected with **[sparkDash](https://github.com/MiaAI-Lab/sparkDash/)**.
+
+### This fork
+
+- **Patch `0090`**: reference-counted pages in the paged global `int4` KV pool. A kept prompt state holds the pages under its length; restoring it into any slot shares them and copies only the page its length falls inside. Under pool pressure the least recently used kept states let go first. Without the pool, states stay bound to their slot as before.
 
 ### Upstream Projects & Acknowledgements
 
